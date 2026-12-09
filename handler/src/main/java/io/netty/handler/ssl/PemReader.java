@@ -20,6 +20,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.base64.Base64;
 import io.netty.util.CharsetUtil;
+import io.netty.util.internal.PlatformDependent;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 
@@ -45,16 +46,24 @@ final class PemReader {
 
     private static final InternalLogger logger = InternalLoggerFactory.getInstance(PemReader.class);
 
-    private static final Pattern CERT_PATTERN = Pattern.compile(
-            "-+BEGIN\\s+.*CERTIFICATE[^-]*-+(?:\\s|\\r|\\n)+" + // Header
-                    "([a-z0-9+/=\\r\\n]+)" +                    // Base64 text
-                    "-+END\\s+.*CERTIFICATE[^-]*-+",            // Footer
-            Pattern.CASE_INSENSITIVE);
-    private static final Pattern KEY_PATTERN = Pattern.compile(
-            "-+BEGIN\\s+.*PRIVATE\\s+KEY[^-]*-+(?:\\s|\\r|\\n)+" + // Header
-                    "([a-z0-9+/=\\r\\n]+)" +                       // Base64 text
-                    "-+END\\s+.*PRIVATE\\s+KEY[^-]*-+",            // Footer
-            Pattern.CASE_INSENSITIVE);
+    // The patterns below are written so that matching is linear in the size of the input, as the PEM data may be
+    // supplied by an untrusted party (ReDoS, CWE-1333):
+    //  - We do not start with an unbounded "-+" as this makes Matcher.find(...) quadratic for a long run of '-'
+    //    (every start offset in the run is tried and consumes the rest of the run). Instead we match the keyword
+    //    and require that it is directly preceded by a '-' via a lookbehind. The leading dashes are not needed
+    //    by the callers, only the end of the match is used.
+    //  - The label between the keyword and the closing dashes is first checked with a lookahead and then consumed
+    //    with a possessive quantifier, so there is no backtracking over every occurrence of the label text.
+    //  - Header, body and footer are matched separately so the body is never re-scanned by a failing footer.
+    private static final Pattern CERT_HEADER = Pattern.compile(
+            "(?<=-)BEGIN\\s(?=[^-\\r\\n]*CERTIFICATE)([^-\\r\\n]*+)-++\\s++", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CERT_FOOTER = Pattern.compile(
+            "(?<=-)END\\s(?=[^-\\r\\n]*CERTIFICATE)([^-\\r\\n]*+)-++\\s*+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern KEY_HEADER = Pattern.compile(
+            "(?<=-)BEGIN\\s(?=[^-\\r\\n]*PRIVATE\\s+KEY)[^-\\r\\n]*+-++\\s++", Pattern.CASE_INSENSITIVE);
+    private static final Pattern KEY_FOOTER = Pattern.compile(
+            "(?<=-)END\\s(?=[^-\\r\\n]*PRIVATE\\s+KEY)[^-\\r\\n]*+-++\\s*+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BODY = Pattern.compile("[a-z0-9+/=][a-z0-9+/=\\r\\n]*", Pattern.CASE_INSENSITIVE);
 
     static ByteBuf[] readCertificates(File file) throws CertificateException {
         try {
@@ -79,19 +88,45 @@ final class PemReader {
         }
 
         List<ByteBuf> certs = new ArrayList<ByteBuf>();
-        Matcher m = CERT_PATTERN.matcher(content);
+        Matcher m = CERT_HEADER.matcher(content);
         int start = 0;
-        for (;;) {
-            if (!m.find(start)) {
-                break;
+        try {
+            for (;;) {
+                if (!m.find(start)) {
+                    break;
+                }
+                // Here and below it's necessary to save the position as it is reset
+                // after calling usePattern() on Android due to a bug.
+                //
+                // See https://issuetracker.google.com/issues/293206296
+                start = m.end();
+                m.usePattern(BODY);
+                if (!m.find(start)) {
+                    break;
+                }
+
+                ByteBuf base64 = Unpooled.copiedBuffer(m.group(0), CharsetUtil.US_ASCII);
+                try {
+                    start = m.end();
+                    m.usePattern(CERT_FOOTER);
+                    if (!m.find(start)) {
+                        // Certificate is incomplete.
+                        break;
+                    }
+                    ByteBuf der = Base64.decode(base64);
+                    certs.add(der);
+                } finally {
+                    base64.release();
+                }
+
+                start = m.end();
+                m.usePattern(CERT_HEADER);
             }
-
-            ByteBuf base64 = Unpooled.copiedBuffer(m.group(1), CharsetUtil.US_ASCII);
-            ByteBuf der = Base64.decode(base64);
-            base64.release();
-            certs.add(der);
-
-            start = m.end();
+        } catch (Throwable e) {
+            for (ByteBuf cert : certs) {
+                cert.release();
+            }
+            PlatformDependent.throwException(e);
         }
 
         if (certs.isEmpty()) {
@@ -123,16 +158,34 @@ final class PemReader {
             throw new KeyException("failed to read key input stream", e);
         }
 
-        Matcher m = KEY_PATTERN.matcher(content);
-        if (!m.find()) {
-            throw new KeyException("could not find a PKCS #8 private key in input stream" +
-                    " (see https://netty.io/wiki/sslcontextbuilder-and-private-key.html for more information)");
+        int start = 0;
+        Matcher m = KEY_HEADER.matcher(content);
+        if (!m.find(start)) {
+            throw keyNotFoundException();
+        }
+        start = m.end();
+        m.usePattern(BODY);
+        if (!m.find(start)) {
+            throw keyNotFoundException();
         }
 
-        ByteBuf base64 = Unpooled.copiedBuffer(m.group(1), CharsetUtil.US_ASCII);
-        ByteBuf der = Base64.decode(base64);
-        base64.release();
-        return der;
+        ByteBuf base64 = Unpooled.copiedBuffer(m.group(0), CharsetUtil.US_ASCII);
+        try {
+            start = m.end();
+            m.usePattern(KEY_FOOTER);
+            if (!m.find(start)) {
+                // Key is incomplete.
+                throw keyNotFoundException();
+            }
+            return Base64.decode(base64);
+        } finally {
+            base64.release();
+        }
+    }
+
+    private static KeyException keyNotFoundException() {
+        return new KeyException("could not find a PKCS #8 private key in input stream" +
+                " (see https://netty.io/wiki/sslcontextbuilder-and-private-key.html for more information)");
     }
 
     private static String readContent(InputStream in) throws IOException {
