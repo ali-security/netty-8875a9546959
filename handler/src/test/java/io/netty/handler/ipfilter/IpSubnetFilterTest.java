@@ -23,6 +23,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.internal.SocketUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
@@ -32,6 +33,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -227,6 +229,103 @@ public class IpSubnetFilterTest {
         EmbeddedChannel ch = newEmbeddedInetChannel("FFFF::1", new IpSubnetFilter(rule));
         assertTrue(ch.isActive());
         assertTrue(ch.close().isSuccess());
+    }
+
+    @Test
+    public void testOverlappingRulesWithDifferentRuleTypeThrows() {
+        // ACCEPT 10.0.0.0/8 followed by REJECT 10.5.0.0/16: the REJECT rule is fully contained within
+        // the broader ACCEPT supernet. Silently dropping it during de-duplication would turn the REJECT
+        // into an implicit ACCEPT, so construction must fail loudly instead.
+        final List<IpSubnetFilterRule> rules = new ArrayList<IpSubnetFilterRule>();
+        rules.add(new IpSubnetFilterRule("10.0.0.0", 8, IpFilterRuleType.ACCEPT));
+        rules.add(new IpSubnetFilterRule("10.5.0.0", 16, IpFilterRuleType.REJECT));
+
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new IpSubnetFilter(rules);
+            }
+        });
+    }
+
+    @Test
+    public void testOverlappingRulesWithSameRuleTypeDoesNotThrow() {
+        // Both rules are ACCEPT, so coalescing the more specific one is semantically safe.
+        List<IpSubnetFilterRule> rules = new ArrayList<IpSubnetFilterRule>();
+        rules.add(new IpSubnetFilterRule("10.0.0.0", 8, IpFilterRuleType.ACCEPT));
+        rules.add(new IpSubnetFilterRule("10.5.0.0", 16, IpFilterRuleType.ACCEPT));
+
+        IpSubnetFilter filter = new IpSubnetFilter(false, rules);
+        assertTrue(filter.accept(null, newSockAddress("10.5.1.1")));
+        assertTrue(filter.accept(null, newSockAddress("10.1.1.1")));
+    }
+
+    @Test
+    public void testOverlappingRulesWithSameNetworkAddressAndDifferentRuleTypeThrows() {
+        // REJECT 10.0.0.0/16 listed before ACCEPT 10.0.0.0/8: both share the same network address, so the
+        // broader rule must still be ordered first and the REJECT carve-out must not be silently dropped.
+        final List<IpSubnetFilterRule> rules = new ArrayList<IpSubnetFilterRule>();
+        rules.add(new IpSubnetFilterRule("10.0.0.0", 16, IpFilterRuleType.REJECT));
+        rules.add(new IpSubnetFilterRule("10.0.0.0", 8, IpFilterRuleType.ACCEPT));
+
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new IpSubnetFilter(rules);
+            }
+        });
+    }
+
+    @Test
+    public void testOverlappingIpv4RulesAboveSignBitWithDifferentRuleTypeThrows() {
+        // 192.168.0.0/16 has the IPv4 sign bit set. With a signed comparison it would sort before
+        // 0.0.0.0/0 and the overlap would go undetected.
+        final List<IpSubnetFilterRule> rules = new ArrayList<IpSubnetFilterRule>();
+        rules.add(new IpSubnetFilterRule("0.0.0.0", 0, IpFilterRuleType.ACCEPT));
+        rules.add(new IpSubnetFilterRule("192.168.0.0", 16, IpFilterRuleType.REJECT));
+
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new IpSubnetFilter(rules);
+            }
+        });
+    }
+
+    @Test
+    public void testOverlappingIpv6RulesWithDifferentRuleTypeThrows() {
+        final List<IpSubnetFilterRule> rules = new ArrayList<IpSubnetFilterRule>();
+        rules.add(new IpSubnetFilterRule("2001:db8::", 32, IpFilterRuleType.ACCEPT));
+        rules.add(new IpSubnetFilterRule("2001:db8:abcd::", 48, IpFilterRuleType.REJECT));
+
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new IpSubnetFilter(rules);
+            }
+        });
+    }
+
+    @Test
+    public void testIpv4RulesAreComparedUnsigned() {
+        IpSubnetFilterRule low = new IpSubnetFilterRule("127.255.255.255", 32, IpFilterRuleType.ACCEPT);
+        IpSubnetFilterRule high = new IpSubnetFilterRule("128.0.0.0", 32, IpFilterRuleType.ACCEPT);
+        assertTrue(low.compareTo(high) < 0);
+        assertTrue(high.compareTo(low) > 0);
+
+        // Non-overlapping rules on both sides of the sign bit must still be found by the binary search.
+        List<IpSubnetFilterRule> rules = new ArrayList<IpSubnetFilterRule>();
+        rules.add(new IpSubnetFilterRule("192.168.0.0", 16, IpFilterRuleType.REJECT));
+        rules.add(new IpSubnetFilterRule("10.0.0.0", 8, IpFilterRuleType.REJECT));
+        rules.add(new IpSubnetFilterRule("172.16.0.0", 12, IpFilterRuleType.REJECT));
+        rules.add(new IpSubnetFilterRule("127.0.0.0", 8, IpFilterRuleType.REJECT));
+        IpSubnetFilter filter = new IpSubnetFilter(rules);
+        assertFalse(filter.accept(null, newSockAddress("192.168.1.1")));
+        assertFalse(filter.accept(null, newSockAddress("10.1.1.1")));
+        assertFalse(filter.accept(null, newSockAddress("172.16.1.1")));
+        assertFalse(filter.accept(null, newSockAddress("127.0.0.1")));
+        assertTrue(filter.accept(null, newSockAddress("8.8.8.8")));
+        assertTrue(filter.accept(null, newSockAddress("200.1.1.1")));
     }
 
     private static IpSubnetFilterRule buildRejectIP(String ipAddress, int mask) {
