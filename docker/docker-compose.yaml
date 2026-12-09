@@ -52,7 +52,7 @@ services:
     <<: *common
     command: '/bin/bash -cl "
       ./mvnw -B -ntp clean install -pl handler -am -DskipTests=true -Dcheckstyle.skip=true -Danimal.sniffer.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true &&
-      ./mvnw -B -ntp -Pboringssl,leak install -pl handler -Dio.netty.testsuite.badHost=netty.io -Dcheckstyle.skip=true -Danimal.sniffer.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true -Dtest=$${TEST_FILTER:-SniHandlerTest,ParameterizedSslHandlerTest,SslHandlerTest,JdkSslEngineTest,ReferenceCountedOpenSslEngineTest,OptionalSslHandlerTest,SslUtilsTest,IpSubnetFilterTest,SimpleTrustManagerFactoryTest} -Dsurefire.failIfNoSpecifiedTests=false
+      ./mvnw -B -ntp -Pboringssl,leak install -pl handler -Dio.netty.testsuite.badHost=netty.io -Dcheckstyle.skip=true -Danimal.sniffer.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true -Dtest=$${TEST_FILTER:-SniHandlerTest,ParameterizedSslHandlerTest,SslHandlerTest,JdkSslEngineTest,ReferenceCountedOpenSslEngineTest,OptionalSslHandlerTest,SslUtilsTest,IpSubnetFilterTest,SimpleTrustManagerFactoryTest,SslHandlerControlOutputTest,SslContextSessionIdContextTest,PemReaderTest,SslClientHelloHandlerTest,OpenSslClientContextTest} -Dsurefire.failIfNoSpecifiedTests=false
     "'
 
   build-codecs:
